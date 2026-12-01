@@ -29,6 +29,46 @@ script.on_load(function()
   _sc_needs_rebuild = true
 end)
 
+local function ensure_output_entity(entity)
+  local surface = entity.surface
+  local output_entity = surface.find_entity("switch-combinator-output", {entity.position.x, entity.position.y + 1})
+  if not output_entity then
+    output_entity = surface.create_entity{
+      name = "switch-combinator-output",
+      position = {x = entity.position.x, y = entity.position.y + 1},
+      force = entity.force,
+      create_build_effect_smoke = false
+    }
+    -- Fallback: same position if y+1 blocked
+    if not output_entity then
+      output_entity = surface.create_entity{
+        name = "switch-combinator-output",
+        position = {x = entity.position.x, y = entity.position.y},
+        force = entity.force,
+        create_build_effect_smoke = false
+      }
+    end
+  end
+  if not output_entity or not output_entity.valid then return nil end
+
+  output_entity.destructible = false
+  output_entity.operable = false
+  output_entity.minable = false
+
+  local out_red = entity.get_wire_connector(defines.wire_connector_id.combinator_output_red, true)
+  local cc_red = output_entity.get_wire_connector(defines.wire_connector_id.circuit_red, true)
+  if out_red and cc_red then
+    out_red.connect_to(cc_red, false, defines.wire_origin.script)
+  end
+  local out_green = entity.get_wire_connector(defines.wire_connector_id.combinator_output_green, true)
+  local cc_green = output_entity.get_wire_connector(defines.wire_connector_id.circuit_green, true)
+  if out_green and cc_green then
+    out_green.connect_to(cc_green, false, defines.wire_origin.script)
+  end
+
+  return output_entity
+end
+
 -- Migration: rebuild sc_entities from existing placed entities
 local function rebuild_entity_registry()
   if not storage.sc_entities then storage.sc_entities = {} end
@@ -51,50 +91,21 @@ local function rebuild_entity_registry()
   for _, surface in pairs(game.surfaces) do
     for _, ent in pairs(surface.find_entities_filtered{name = "switch-combinator"}) do
       local un = ent.unit_number
-      if not storage.sc_entities[un] then
-        -- Find or create the output entity
-        local output_entity = surface.find_entity("switch-combinator-output", {ent.position.x, ent.position.y + 1})
-        if not output_entity then
-          output_entity = surface.create_entity{
-            name = "switch-combinator-output",
-            position = {x = ent.position.x, y = ent.position.y + 1},
-            force = ent.force,
-            create_build_effect_smoke = false
-          }
-          -- Fallback: same position if y+1 blocked
-          if not output_entity then
-            output_entity = surface.create_entity{
-              name = "switch-combinator-output",
-              position = {x = ent.position.x, y = ent.position.y},
-              force = ent.force,
-              create_build_effect_smoke = false
-            }
+      local entry = storage.sc_entities[un]
+      if not entry or not (entry.output_entity and entry.output_entity.valid) then
+        local output_entity = ensure_output_entity(ent)
+        if output_entity then
+          if not entry then
+            entry = {}
+            storage.sc_entities[un] = entry
           end
-          if output_entity then
-            output_entity.destructible = false
-            output_entity.operable = false
-            output_entity.minable = false
-          end
+          entry.entity = ent
+          entry.output_entity = output_entity
         end
-        if output_entity and output_entity.valid then
-          -- Ensure wiring
-          local out_red = ent.get_wire_connector(defines.wire_connector_id.combinator_output_red, true)
-          local cc_red = output_entity.get_wire_connector(defines.wire_connector_id.circuit_red, true)
-          if out_red and cc_red then
-            out_red.connect_to(cc_red, false, defines.wire_origin.script)
-          end
-          local out_green = ent.get_wire_connector(defines.wire_connector_id.combinator_output_green, true)
-          local cc_green = output_entity.get_wire_connector(defines.wire_connector_id.circuit_green, true)
-          if out_green and cc_green then
-            out_green.connect_to(cc_green, false, defines.wire_origin.script)
-          end
-
-          storage.sc_entities[un] = { entity = ent, output_entity = output_entity }
-        end
-        -- Ensure entity data exists
-        if not storage.entity_data[un] then
-          state_manager.init_entity(un)
-        end
+      end
+      -- Ensure entity data exists
+      if not storage.entity_data[un] then
+        state_manager.init_entity(un)
       end
     end
   end
@@ -208,26 +219,51 @@ local function evaluate_entity(un, entry)
   local section = cb.get_section(1)
   if not section then return end
 
+  local desired = {}
+  for key, sig in pairs(output_signals) do
+    if sig.count ~= 0 then
+      desired[#desired + 1] = {
+        key = key,
+        value = {
+          type = signal_utils.signal_type(sig.signal),
+          name = sig.signal.name,
+          quality = sig.signal.quality or "normal"
+        },
+        count = sig.count
+      }
+    end
+  end
+  table.sort(desired, function(a, b) return a.key < b.key end)
+
+  local unchanged = section.filters_count == #desired
+  if unchanged then
+    for i, want in ipairs(desired) do
+      local slot = section.get_slot(i)
+      local value = slot and slot.value
+      if not value
+        or (value.type or "item") ~= want.value.type
+        or value.name ~= want.value.name
+        or (value.quality or "normal") ~= want.value.quality
+        or slot.min ~= want.count
+        or slot.max ~= want.count then
+        unchanged = false
+        break
+      end
+    end
+  end
+  if unchanged then return end
+
   for i = section.filters_count, 1, -1 do
     section.clear_slot(i)
   end
 
   -- Write new output signals
-  local slot_idx = 1
-  for _, entry_sig in pairs(output_signals) do
-    if entry_sig.count ~= 0 then
-      local slot_signal = {
-        type = signal_utils.signal_type(entry_sig.signal),
-        name = entry_sig.signal.name,
-        quality = entry_sig.signal.quality or "normal"
-      }
-      section.set_slot(slot_idx, {
-        value = slot_signal,
-        min = entry_sig.count,
-        max = entry_sig.count
-      })
-      slot_idx = slot_idx + 1
-    end
+  for i, want in ipairs(desired) do
+    section.set_slot(i, {
+      value = want.value,
+      min = want.count,
+      max = want.count
+    })
   end
 end
 
@@ -242,6 +278,9 @@ local function evaluate_all_entities()
   if not storage.sc_entities then return end
   for un, entry in pairs(storage.sc_entities) do
     if entry.entity and entry.entity.valid then
+      if not (entry.output_entity and entry.output_entity.valid) then
+        entry.output_entity = ensure_output_entity(entry.entity)
+      end
       evaluate_entity(un, entry)
     else
       -- Clean up invalid entries and destroy orphaned output entities
@@ -272,42 +311,7 @@ local function on_entity_built(event)
   state_manager.init_entity(entity.unit_number)
 
   -- Create hidden output constant combinator
-  local output_pos = {x = entity.position.x, y = entity.position.y + 1}
-  local output_entity = entity.surface.create_entity{
-    name = "switch-combinator-output",
-    position = output_pos,
-    force = entity.force,
-    create_build_effect_smoke = false
-  }
-
-  -- Fallback: try same position if y+1 is blocked (entity has no collision)
-  if not output_entity then
-    output_entity = entity.surface.create_entity{
-      name = "switch-combinator-output",
-      position = {x = entity.position.x, y = entity.position.y},
-      force = entity.force,
-      create_build_effect_smoke = false
-    }
-  end
-
-  if output_entity and output_entity.valid then
-    output_entity.destructible = false
-    output_entity.operable = false
-    output_entity.minable = false
-
-    -- Wire the output combinator to the visible entity's output connectors
-    -- so signals from the constant combinator appear on the switch-combinator's output wires
-    local out_red = entity.get_wire_connector(defines.wire_connector_id.combinator_output_red, true)
-    local cc_red = output_entity.get_wire_connector(defines.wire_connector_id.circuit_red, true)
-    if out_red and cc_red then
-      out_red.connect_to(cc_red, false, defines.wire_origin.script)
-    end
-    local out_green = entity.get_wire_connector(defines.wire_connector_id.combinator_output_green, true)
-    local cc_green = output_entity.get_wire_connector(defines.wire_connector_id.circuit_green, true)
-    if out_green and cc_green then
-      out_green.connect_to(cc_green, false, defines.wire_origin.script)
-    end
-  end
+  local output_entity = ensure_output_entity(entity)
 
   -- Register for fast lookup
   if not storage.sc_entities then storage.sc_entities = {} end
